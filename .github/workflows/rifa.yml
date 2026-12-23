@@ -1,0 +1,143 @@
+name: Resultados de la rifa
+on:
+  push:
+    branches: [main]
+    paths: [index.html, .github/workflows/rifa.yml]
+  workflow_dispatch:
+  schedule:
+    # El 5 de enero, Vitoria lleva una hora de adelanto sobre UTC.
+    # El primer intento espera hasta las 00:00. Los otros dos son de respaldo.
+    - cron: '35 22 4 1 *'
+    - cron: '7,37 23 4 1 *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    if: github.repository == 'findecursorifa-create/rifa' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment:
+      name: github-pages
+      url: ${{ steps.web.outputs.page_url }}
+    steps:
+      - name: Leer la página original
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Comprobar la hora de publicación
+        id: reloj
+        shell: python
+        run: |
+          import os, time
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          zona = ZoneInfo("Europe/Madrid")
+          objetivo = datetime(2027, 1, 5, 0, 0, tzinfo=zona).timestamp()
+          evento = os.environ["GITHUB_EVENT_NAME"]
+          if evento == "schedule":
+              if datetime.fromtimestamp(time.time(), zona).year != 2027:
+                  raise SystemExit(0)
+              while 0 < (restante := objetivo - time.time()) <= 1800:
+                  time.sleep(min(restante, 30))
+          fase = "final" if time.time() >= objetivo else "previa"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as salida:
+              print("fase=" + fase, file=salida)
+
+      - name: Preparar la página sin imprimir los números
+        if: steps.reloj.outputs.fase != ''
+        shell: python
+        env:
+          NUMEROS: ${{ secrets.GANADORES_RIFA }}
+          FASE: ${{ steps.reloj.outputs.fase }}
+        run: |
+          import os, re, time
+          from datetime import datetime
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          def fallo(mensaje):
+              raise SystemExit("::error::" + mensaje)
+
+          html = Path("index.html").read_text(encoding="utf-8")
+          marca = '<div class="results">'
+          if html.count(marca) != 1:
+              fallo("El diseño de index.html ha cambiado. Revisa la sección de resultados.")
+          inicio = html.index(marca)
+          fin = html.index("</div>", inicio) + len("</div>")
+          bruto = os.environ.get("NUMEROS", "").strip()
+          final = os.environ["FASE"] == "final"
+          if bruto:
+              datos = [v.strip() for v in bruto.split(",")]
+              if len(datos) != 3 or not all(re.fullmatch("[0-9]{1,3}", v) for v in datos):
+                  fallo("En GANADORES_RIFA escribe tres números de hasta tres cifras separados por comas.")
+              numeros = [str(int(v)) for v in datos]
+              if "0" in numeros or len(set(numeros)) != 3:
+                  fallo("Comprueba los números. Deben ser tres papeletas distintas del 001 al 999.")
+              print("Formato correcto. Comprueba el orden de los premios con el acta del sorteo.")
+          elif final or os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+              fallo("Falta el secreto GANADORES_RIFA. Guárdalo y pulsa Run workflow en la rama main.")
+          else:
+              print("::warning::Falta guardar GANADORES_RIFA tras el sorteo. La web sigue en espera.")
+
+          if final:
+              limite = datetime(2027, 1, 5, 0, 0, tzinfo=ZoneInfo("Europe/Madrid")).timestamp()
+              if time.time() < limite:
+                  fallo("Todavía no es la hora de publicación.")
+              premios = ("Tarjeta regalo", "Air Fryer", "Cena en el Bar Manolo")
+              bloque = '<div class="results" id="premiados"><strong>Papeletas ganadoras</strong>'
+              for i, (premio, numero) in enumerate(zip(premios, numeros), 1):
+                  bloque += (f'<p class="ganador"><span>{premio}</span>'
+                             f'<b>N.º {numero}</b></p>')
+              bloque += '</div>'
+              estilo = ('.ganador{display:grid;grid-template-columns:minmax(0,1fr) max-content;align-items:center;'
+                        'gap:6px 16px;border-top:1px solid #555;padding-top:12px}'
+                        '@media(max-width:520px){.ganador{grid-template-columns:1fr}}'
+                        '.ganador b{font-size:1.55rem;font-variant-numeric:tabular-nums;color:#fff;white-space:nowrap}')
+              html = html[:inicio] + bloque + html[fin:]
+              html = html.replace('</style>', estilo + '</style>', 1)
+              html = html.replace("¡Suerte! Conserva tu papeleta original.",
+                                  "")
+          else:
+              bloque = marca + '<strong>Pendientes de publicación</strong>'
+              bloque += '<p>Consulta los números ganadores el 5 de enero de 2027 a partir de las 00:00 (hora peninsular).</p></div>'
+              html = html[:inicio] + bloque + html[fin:]
+              refresco = """<script>
+              const hora = Date.parse("2027-01-05T00:00:00+01:00");
+              async function comprobar() {
+                const ahora = Date.now();
+                if (document.hidden || ahora < hora || ahora > hora + 14400000) return;
+                try {
+                  const ruta = "./index.html?consulta=" + Math.floor(ahora / 30000);
+                  const r = await fetch(ruta, {cache:"no-store"});
+                  if (!r.ok) return;
+                  const doc = new DOMParser().parseFromString(await r.text(),"text/html");
+                  if (doc.getElementById("premiados")) location.replace(ruta);
+                } catch {}
+              }
+              comprobar();
+              setInterval(comprobar,30000);
+              document.addEventListener("visibilitychange",comprobar);
+              </script>"""
+              html = html.replace("</body>", refresco + "</body>", 1)
+          destino = Path(os.environ["RUNNER_TEMP"]) / "rifa-web"
+          destino.mkdir()
+          (destino / "index.html").write_text(html, encoding="utf-8")
+
+      - name: Subir únicamente la página preparada
+        if: steps.reloj.outputs.fase != ''
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/rifa-web
+
+      - name: Publicar en el QR habitual
+        id: web
+        if: steps.reloj.outputs.fase != ''
+        uses: actions/deploy-pages@v4
